@@ -1,158 +1,175 @@
-import os
-import pandas as pd
+"""
+model/train.py
+Multi-modal training pipeline for Monkeypox detection:
+1. Pre-trained Xception CNN for visual features
+2. Small projection head for the two clinical symptoms (fever, lymphadenopathy)
+3. Late fusion classifier
+
+Label convention: Monkeypox = 0, Others = 1; the sigmoid output is P(Others).
+Note: the symptom values are synthetic and drawn from the class label (see README),
+so validation accuracy here overstates real diagnostic ability.
+"""
+
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import numpy as np
 import tensorflow as tf
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import seaborn as sns
-from sklearn.metrics import confusion_matrix, classification_report
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
-from tensorflow.keras.layers import Input, Dense, Dropout, GlobalAveragePooling2D, Concatenate
+from tensorflow.keras.layers import (
+    Input, Dense, Dropout, GlobalAveragePooling2D, Concatenate, BatchNormalization
+)
 from tensorflow.keras.models import Model
 from tensorflow.keras.optimizers import Adam
 from tensorflow.keras.applications import Xception
-from tensorflow.keras.applications.xception import preprocess_input
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-def build_xception_model_with_metadata(image_size=(128, 128, 3), dropout_rate=0.5):
+
+from utils.preprocessing import IMAGE_SIZE, SAVED_MODEL_DIR, load_metadata_csv, make_dataset
+
+plt.rcParams['font.sans-serif'] = 'Arial'
+plt.rcParams['font.family'] = 'sans-serif'
+plt.rcParams['figure.facecolor'] = 'white'
+plt.rcParams['axes.facecolor'] = 'white'
+
+BATCH_SIZE = 32
+EPOCHS = 10
+RANDOM_SEED = 42
+
+tf.keras.utils.set_random_seed(RANDOM_SEED)
+
+
+def build_enhanced_multimodal_model(image_size=(128, 128, 3), dropout_rate=0.4):
+    """
+    - Image branch: Xception (ImageNet, frozen) -> GAP -> Dense(128)
+    - Metadata branch: Dense(16) -> BatchNormalization -> Dense(8)
+    - Late fusion: Concatenate -> Dense(32) -> Dense(1, sigmoid)
+    """
     image_input = Input(shape=image_size, name="image_input")
     base_model = Xception(weights='imagenet', include_top=False, input_shape=image_size)
     base_model.trainable = False
+
     x = base_model(image_input, training=False)
-    x = GlobalAveragePooling2D()(x)
-    x = Dense(256, activation='relu')(x)
-    x = Dropout(dropout_rate)(x)
+    x = GlobalAveragePooling2D(name="gap")(x)
+    x = Dense(128, activation='relu', name="img_dense")(x)
+    x = Dropout(dropout_rate, name="img_dropout")(x)
+
     metadata_input = Input(shape=(2,), name="metadata_input")
-    combined = Concatenate()([x, metadata_input])
-    combined_output = Dense(1, activation='sigmoid')(combined)
-    model = Model(inputs=[image_input, metadata_input], outputs=combined_output)
-    model.compile(optimizer=Adam(learning_rate=0.001), loss='binary_crossentropy', metrics=['accuracy'])
+    m = Dense(16, activation='relu', name="meta_dense1")(metadata_input)
+    m = BatchNormalization(name="meta_bn")(m)
+    m = Dense(8, activation='relu', name="meta_dense2")(m)
+
+    combined = Concatenate(name="multimodal_fusion")([x, m])
+    combined = Dense(32, activation='relu', name="fusion_dense")(combined)
+    combined = Dropout(0.2, name="fusion_dropout")(combined)
+    output = Dense(1, activation='sigmoid', name="output")(combined)
+
+    model = Model(inputs=[image_input, metadata_input], outputs=output, name="Enhanced_MultiModal_Xception")
+    model.compile(optimizer=Adam(learning_rate=1e-3), loss='binary_crossentropy', metrics=['accuracy'])
     return model
-def create_multi_input_generators(train_df, val_df, image_size=(128, 128), batch_size=32):
-    datagen = ImageDataGenerator(preprocessing_function=preprocess_input)
-    train_img_gen = datagen.flow_from_dataframe(
-        dataframe=train_df,
-        x_col="filename",
-        y_col="class",
-        target_size=image_size,
-        batch_size=batch_size,
-        class_mode='binary',
-        shuffle=False
-    )
-    val_img_gen = datagen.flow_from_dataframe(
-        dataframe=val_df,
-        x_col="filename",
-        y_col="class",
-        target_size=image_size,
-        batch_size=batch_size,
-        class_mode='binary',
-        shuffle=False
-    )
-    print("Train samples:", train_img_gen.samples)
-    print("Validation samples:", val_img_gen.samples)
-    def multi_generator(image_gen, df):
-        metadata_cols = ['fever', 'lymph_nodes']
-        while True:
-            images, labels = next(image_gen)
-            idx = (image_gen.batch_index - 1) * image_gen.batch_size
-            batch_metadata = df[metadata_cols].iloc[idx: idx + len(images)].values
-            yield {"image_input": images, "metadata_input": batch_metadata}, labels
-    return multi_generator(train_img_gen, train_df), multi_generator(val_img_gen,val_df), train_img_gen.samples, val_img_gen.samples
-def plot_metrics(history):
-    plt.figure(figsize=(12, 4))
-    plt.subplot(1, 2, 1)
-    plt.plot(history.history['accuracy'], label='Train Accuracy')
-    plt.plot(history.history['val_accuracy'], label='Validation Accuracy')
-    plt.title('Model Accuracy')
-    plt.xlabel('Epochs')
-    plt.ylabel('Accuracy')
-    plt.legend()
-    plt.subplot(1, 2, 2)
-    plt.plot(history.history['loss'], label='Train Loss')
-    plt.plot(history.history['val_loss'], label='Validation Loss')
-    plt.title('Model Loss')
-    plt.xlabel('Epochs')
-    plt.ylabel('Loss')
-    plt.legend()
+
+
+def balanced_class_weights(labels):
+    """Weights inversely proportional to class frequency (sklearn's 'balanced' rule)."""
+    labels = np.asarray(labels).astype(int)
+    counts = np.bincount(labels, minlength=2)
+    return {i: len(labels) / (2.0 * c) for i, c in enumerate(counts) if c > 0}
+
+
+def plot_and_save_metrics(history, save_dir):
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5), dpi=300)
+    epochs_range = range(1, len(history.history['accuracy']) + 1)
+
+    ax1.plot(epochs_range, history.history['accuracy'], 'b-', label='Train Accuracy', linewidth=2)
+    ax1.plot(epochs_range, history.history['val_accuracy'], 'r--', label='Val Accuracy', linewidth=2)
+    ax1.set_title('Model Accuracy (Multi-Modal Xception)', fontsize=11, fontweight='bold', pad=10)
+    ax1.set_xlabel('Epochs')
+    ax1.set_ylabel('Accuracy')
+    ax1.legend(loc='lower right')
+    ax1.grid(True, linestyle='--', alpha=0.5)
+
+    ax2.plot(epochs_range, history.history['loss'], 'b-', label='Train Loss', linewidth=2)
+    ax2.plot(epochs_range, history.history['val_loss'], 'r--', label='Val Loss', linewidth=2)
+    ax2.set_title('Model Loss (Binary Cross-Entropy)', fontsize=11, fontweight='bold', pad=10)
+    ax2.set_xlabel('Epochs')
+    ax2.set_ylabel('Loss')
+    ax2.legend(loc='upper right')
+    ax2.grid(True, linestyle='--', alpha=0.5)
+
     plt.tight_layout()
-    plt.show()
-def evaluate_model(model, val_df, batch_size=32, image_size=(128, 128)):
-    print("\n--- Evaluating Model ---")
-    datagen = ImageDataGenerator(preprocessing_function=preprocess_input)
-    val_img_gen = datagen.flow_from_dataframe(
-        dataframe=val_df,
-        x_col="filename",
-        y_col="class",
-        target_size=image_size,
-        batch_size=batch_size,
-        class_mode='binary',
-        shuffle=False
-    )
-    y_pred = []
-    y_true = []
-    metadata_cols = ['fever', 'lymph_nodes']
-    print(f"Generating predictions for all {val_img_gen.samples} validation images...")
-    for i in range(len(val_img_gen)):
-        images, labels = val_img_gen[i]
-        idx = i * batch_size
-        batch_metadata = val_df[metadata_cols].iloc[idx: idx + len(images)].values
-        preds = model.predict({"image_input": images, "metadata_input": batch_metadata}, verbose=0)
-        y_pred.extend(np.round(preds).astype(int).flatten())
-        y_true.extend(labels)
-    y_pred = np.array(y_pred)
-    y_true = np.array(y_true)
-    conf_matrix = confusion_matrix(y_true, y_pred)
-    plt.figure(figsize=(6, 6))
-    sns.heatmap(conf_matrix, annot=True, fmt="d", cmap="Blues",
-                xticklabels=['Monkeypox', 'Others'],
-                yticklabels=['Monkeypox', 'Others'])
-    plt.xlabel("Predicted")
-    plt.ylabel("True")
-    plt.title("Confusion Matrix")
-    plt.show()
-    print("\nClassification Report:")
-    print(classification_report(y_true, y_pred, target_names=['Monkeypox', 'Others'], zero_division=1))
+    out = save_dir / "training_metrics.png"
+    plt.savefig(out)
+    plt.close(fig)
+    print(f"[+] Saved training curves to: {out}")
+
+
 def main():
-    print("1. Loading CSV Metadata...")
-    PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, ".."))
-    train_csv_path = os.path.join(PROJECT_ROOT, "train_metadata.csv")
-    val_csv_path = os.path.join(PROJECT_ROOT, "val_metadata.csv")
-    train_df = pd.read_csv(train_csv_path)
-    val_df = pd.read_csv(val_csv_path)
-    train_df["filename"] = train_df["filename"].apply(
-        lambda x: os.path.join(PROJECT_ROOT, x.replace("..\\", "").replace("../", ""))
-    )
-    val_df["filename"] = val_df["filename"].apply(
-        lambda x: os.path.join(PROJECT_ROOT, x.replace("..\\", "").replace("../", ""))
-    )
-    train_df = train_df.sample(frac=1, random_state=42).reset_index(drop=True)
-    print("2. Initializing Multi-Input Generators...")
-    batch_size = 32
-    train_gen, val_gen, train_steps, val_steps = create_multi_input_generators(train_df, val_df, batch_size=batch_size)
-    print("3. Building Xception Multi-Modal Network...")
-    model = build_xception_model_with_metadata(image_size=(128, 128, 3))
+    print("=" * 60)
+    print("TRAINING MULTI-MODAL XCEPTION MODEL")
+    print("=" * 60)
+
+    train_csv = PROJECT_ROOT / "train_metadata.csv"
+    val_csv = PROJECT_ROOT / "val_metadata.csv"
+    if not train_csv.exists() or not val_csv.exists():
+        raise FileNotFoundError("Metadata CSVs not found. Run `python utils/generate_metadata.py` first.")
+
+    print("1. Loading training and validation data...")
+    train_df = load_metadata_csv(train_csv)
+    val_df = load_metadata_csv(val_csv)
+    train_ds = make_dataset(train_df, batch_size=BATCH_SIZE, shuffle=True, seed=RANDOM_SEED)
+    val_ds = make_dataset(val_df, batch_size=BATCH_SIZE)
+    print(f"   -> Train: {len(train_df)} images {train_df['class'].value_counts().to_dict()}")
+    print(f"   -> Val:   {len(val_df)} images {val_df['class'].value_counts().to_dict()}")
+
+    class_weight = balanced_class_weights(train_df["label"])
+    print(f"   -> Class weights: {class_weight}")
+
+    print("\n2. Building model...")
+    model = build_enhanced_multimodal_model(image_size=(*IMAGE_SIZE, 3))
+    model.summary()
+
+    # The validation set drives early stopping and LR decay, so its scores are
+    # optimistic. Report final results from evaluation/evaluate.py on the test set.
     callbacks = [
-        EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True, verbose=1),
-        ReduceLROnPlateau(monitor='val_loss', factor=0.2, patience=3, min_lr=1e-5, verbose=1)
+        EarlyStopping(monitor='val_loss', patience=4, restore_best_weights=True, verbose=1),
+        ReduceLROnPlateau(monitor='val_loss', factor=0.2, patience=2, min_lr=1e-5, verbose=1),
     ]
-    print("4. Starting Model Training...")
-    epochs = 20
+
+    print("\n3. Training...")
     history = model.fit(
-        train_gen,
-        steps_per_epoch=max(1,train_steps // batch_size),
-        validation_data=val_gen,
-        validation_steps=max(1,val_steps // batch_size),
-        epochs=epochs,
-        callbacks=callbacks
+        train_ds,
+        validation_data=val_ds,
+        epochs=EPOCHS,
+        class_weight=class_weight,
+        callbacks=callbacks,
+        verbose=1,
     )
-    print("\n5. Training Complete! Generating Visualizations...")
-    plot_metrics(history)
-    evaluate_model(model, val_df, batch_size=batch_size)
-    print("\n6. Saving Model...")
-    save_dir = os.path.join(BASE_DIR, "../saved_model")
-    if not os.path.exists(save_dir):
-        os.makedirs(save_dir)
-    model_save_path = os.path.join(save_dir, "model.h5")
-    model.save(model_save_path)
-    print(f"Model successfully saved to: {model_save_path}")
+
+    print("\n4. Saving model and plots...")
+    SAVED_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    plot_and_save_metrics(history, SAVED_MODEL_DIR)
+
+    keras_path = SAVED_MODEL_DIR / "model.keras"
+    model.save(keras_path)
+    print(f"[+] Saved Keras model to: {keras_path}")
+
+    h5_path = SAVED_MODEL_DIR / "model.h5"
+    try:
+        model.save(h5_path)
+        print(f"[+] Saved H5 model to: {h5_path}")
+    except Exception as e:
+        print(f"[!] H5 export skipped ({e}); model.keras is the primary file.")
+
+    print("=" * 60)
+    print("TRAINING COMPLETE - run `python evaluation/evaluate.py` for test results")
+    print("=" * 60)
+
+
 if __name__ == "__main__":
     main()

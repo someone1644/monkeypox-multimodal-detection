@@ -29,10 +29,31 @@ This allows the model to illustrate diagnostic reasoning, where both visual exam
 
 ## Project Structure
 - `app/` – Gradio application  
-- `model/` – Training scripts and saved model  
+- `model/` – Training script  
 - `evaluation/` – Evaluation and testing scripts  
-- `utils/` – Data preprocessing scripts  
-- `data/` – Dataset and metadata CSV files  
+- `utils/` – Shared preprocessing (`preprocessing.py`) and metadata generation  
+- `data/` – Dataset folders (not tracked) and `sample_images/` (the test images)  
+
+---
+
+## Dataset
+This project uses the public Monkeypox Skin Lesion Dataset (MSLD): 228 original images from
+patients with Monkeypox or other rashes (chickenpox, measles), plus augmented copies.
+The images are not in this repository except for `data/sample_images/`, which holds the 45 original
+test images (20 Monkeypox, 25 Others).
+
+1. Download MSLD and extract its `Fold1` split, which keeps patients separate across splits.
+2. Arrange the images as:
+   ```
+   data/train/{Monkeypox,Others}/   (augmented training images)
+   data/val/{Monkeypox,Others}/     (augmented validation images)
+   data/test/{Monkeypox,Others}/    (original test images)
+   ```
+3. Generate the synthetic symptom CSVs (symptoms are drawn once per patient):
+   ```bash
+   python utils/generate_metadata.py
+   ```
+   If `data/test/` is missing, the test CSV is built from `data/sample_images/`.
 
 ---
 
@@ -45,6 +66,10 @@ https://drive.google.com/file/d/1SPjgqz-hum-Ocm6bW4aF2z6-YIuMKiBP/view?usp=shari
 
 After downloading, place it in:
 saved_model/model.h5
+
+Note: the linked model was trained with an older version of `model/train.py` (different fusion head,
+and a data loader that could pair images with the wrong symptom rows). Retrain with the current
+script for results that match this code.
 
 ---
 
@@ -73,6 +98,9 @@ python model/train.py
 ```bash
 python evaluation/evaluate.py
 ```
+Reports test results with Monkeypox as the positive class and 95% confidence intervals, plus a
+metadata ablation (real, zeroed, all-ones and shuffled symptoms) and a symptoms-only baseline,
+which show how much the model relies on the leaked symptom inputs.
 
 ## Results
 No performance figures are claimed. Earlier accuracy and recall numbers were affected by the label leak described above. A fair evaluation needs a model trained on images only, or clinical data collected independently of the label.
