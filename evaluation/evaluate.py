@@ -12,6 +12,7 @@ Reports, with Monkeypox treated as the positive class:
 """
 
 import sys
+import argparse
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +28,8 @@ import matplotlib.pyplot as plt
 from sklearn.metrics import classification_report, confusion_matrix
 
 from utils.preprocessing import (
-    CLASS_NAMES, METADATA_COLS, SAVED_MODEL_DIR, find_model_path, load_metadata_csv, make_dataset
+    CLASS_NAMES, METADATA_COLS, SAVED_MODEL_DIR, find_model_path, load_metadata_csv, make_dataset,
+    model_spec,
 )
 
 plt.rcParams['font.sans-serif'] = ['Arial', 'DejaVu Sans']
@@ -73,16 +75,18 @@ def format_summary(summary):
 
 def predict(model, df, metadata=None):
     """Return predicted labels (0=Monkeypox, 1=Others) in the same row order as df."""
-    ds = make_dataset(df, batch_size=BATCH_SIZE, metadata=metadata)
+    image_size, uses_metadata = model_spec(model)
+    ds = make_dataset(df, batch_size=BATCH_SIZE, metadata=metadata,
+                      image_size=image_size, image_only=not uses_metadata)
     prob_others = model.predict(ds, verbose=0).ravel()
     return (prob_others >= 0.5).astype(int)
 
 
-def save_confusion_matrix(y_true, y_pred):
+def save_confusion_matrix(y_true, y_pred, name, title):
     cm = confusion_matrix(y_true, y_pred, labels=[MONKEYPOX, OTHERS])
     fig, ax = plt.subplots(figsize=(6, 5), dpi=300)
     ax.imshow(cm, interpolation='nearest', cmap=plt.cm.Blues)
-    ax.set_title('Test Set Confusion Matrix - Multi-Modal Xception', fontsize=12, fontweight='bold', pad=12)
+    ax.set_title(f'Test Set Confusion Matrix - {title}', fontsize=12, fontweight='bold', pad=12)
     ax.set_xticks([0, 1])
     ax.set_xticklabels(CLASS_NAMES)
     ax.set_yticks([0, 1])
@@ -96,15 +100,31 @@ def save_confusion_matrix(y_true, y_pred):
                     color="white" if cm[i, j] > thresh else "black")
     plt.tight_layout()
     SAVED_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    out = SAVED_MODEL_DIR / "test_confusion_matrix.png"
+    out = SAVED_MODEL_DIR / f"{name}_test_confusion_matrix.png"
     plt.savefig(out)
     plt.close(fig)
     print(f"[+] Saved confusion matrix to: {out}")
 
 
-def run_test_evaluation():
+def run_ablation(model, test_df, y_true):
+    """Score the same images with real, zeroed, all-ones and shuffled symptom inputs."""
+    print("\n4. Metadata ablation (same images, different symptom inputs):")
+    real = test_df[METADATA_COLS].to_numpy(np.float32)
+    rng = np.random.default_rng(RANDOM_SEED)
+    variants = {
+        "real symptoms": real,
+        "no symptoms (0,0)": np.zeros_like(real),
+        "both symptoms (1,1)": np.ones_like(real),
+        "shuffled symptoms": real[rng.permutation(len(real))],
+    }
+    for label, meta in variants.items():
+        acc = summarize(y_true, predict(model, test_df, metadata=meta))["accuracy"]
+        print(f"   {label:<20} accuracy {acc[0]:6.1%}  (95% CI {acc[1]:5.1%}-{acc[2]:5.1%})")
+
+
+def run_test_evaluation(name="model"):
     print("=" * 60)
-    print("EVALUATION: MULTI-MODAL XCEPTION ON TEST SET")
+    print(f"EVALUATION ON TEST SET: saved_model/{name}")
     print("=" * 60)
 
     if not TEST_CSV.exists():
@@ -116,29 +136,24 @@ def run_test_evaluation():
         print("   [!] Small test set: one image moves accuracy by "
               f"{100 / len(test_df):.1f} points. Read the confidence intervals, not the point estimates.")
 
-    model_path = find_model_path()
+    model_path = find_model_path(name=name)
     print(f"\n2. Loading model: {model_path.name}")
     model = tf.keras.models.load_model(model_path)
+    image_size, uses_metadata = model_spec(model)
+    title = f"{'Multi-Modal' if uses_metadata else 'Image-Only'} Xception ({image_size[0]}px)"
+    print(f"   -> {title}")
 
-    print("\n3. Scoring with the real symptom values...")
+    print("\n3. Scoring the test set" + (" with the real symptom values..." if uses_metadata else "..."))
     y_pred = predict(model, test_df)
     print(classification_report(y_true, y_pred, labels=[MONKEYPOX, OTHERS],
                                 target_names=list(CLASS_NAMES), zero_division=0))
     print(format_summary(summarize(y_true, y_pred)))
-    save_confusion_matrix(y_true, y_pred)
+    save_confusion_matrix(y_true, y_pred, name, title)
 
-    print("\n4. Metadata ablation (same images, different symptom inputs):")
-    real = test_df[METADATA_COLS].to_numpy(np.float32)
-    rng = np.random.default_rng(RANDOM_SEED)
-    variants = {
-        "real symptoms": real,
-        "no symptoms (0,0)": np.zeros_like(real),
-        "both symptoms (1,1)": np.ones_like(real),
-        "shuffled symptoms": real[rng.permutation(len(real))],
-    }
-    for name, meta in variants.items():
-        acc = summarize(y_true, predict(model, test_df, metadata=meta))["accuracy"]
-        print(f"   {name:<20} accuracy {acc[0]:6.1%}  (95% CI {acc[1]:5.1%}-{acc[2]:5.1%})")
+    if uses_metadata:
+        run_ablation(model, test_df, y_true)
+    else:
+        print("\n4. Metadata ablation skipped: this model takes no symptom inputs.")
 
     print("\n5. Symptoms-only baseline (fever OR lymph nodes => Monkeypox, no image):")
     rule = np.where((test_df["fever"] + test_df["lymph_nodes"]) >= 1, MONKEYPOX, OTHERS)
@@ -147,4 +162,7 @@ def run_test_evaluation():
 
 
 if __name__ == "__main__":
-    run_test_evaluation()
+    parser = argparse.ArgumentParser(description="Evaluate a saved model on the test set.")
+    parser.add_argument("--model", default="model",
+                        help="model name in saved_model/, e.g. model, image_only, image_only_finetuned")
+    run_test_evaluation(parser.parse_args().model)

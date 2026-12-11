@@ -92,37 +92,54 @@ saved_model/model.h5
 
 ## Model Training
 ```bash
-python model/train.py
+python model/train.py                                          # multi-modal, frozen Xception, 128 px -> saved_model/model.keras
+python model/train.py --image-only                             # image only, frozen Xception, 128 px -> saved_model/image_only.keras
+python model/train.py --image-only --finetune --image-size 224 # image only, fine-tuned, 224 px     -> saved_model/image_only_finetuned.keras
 ```
+`--finetune` first trains the head on a frozen backbone, then unfreezes Xception's last two blocks
+(BatchNorm layers stay frozen) at a learning rate of 1e-5, with random flips, rotation, zoom and
+contrast applied during training. On a CPU the fine-tuned run takes about 40 minutes.
+
 ## Evaluation
 ```bash
-python evaluation/evaluate.py
+python evaluation/evaluate.py --model model                 # or image_only, image_only_finetuned
 ```
-Reports test results with Monkeypox as the positive class and 95% confidence intervals, plus a
-metadata ablation (real, zeroed, all-ones and shuffled symptoms) and a symptoms-only baseline,
-which show how much the model relies on the leaked symptom inputs.
+Reports test results with Monkeypox as the positive class and 95% confidence intervals. For the
+multi-modal model it also runs a metadata ablation (real, zeroed, all-ones and shuffled symptoms).
+A symptoms-only baseline is printed for comparison.
 
 ## Results
-Retrained with the current code (symptoms drawn once per patient; best epoch 3 of 7, validation
-accuracy 79.3%) and evaluated on the 45 held-out original test images. Monkeypox is the positive class.
+All models were trained with the current code and evaluated on the 45 held-out original test images
+(20 Monkeypox, 25 Others) of MSLD Fold1. Monkeypox is the positive class.
+
+| Model | Test accuracy (95% CI) | Monkeypox sensitivity | Specificity |
+| :--- | :--- | :--- | :--- |
+| Symptoms-only rule, no image | 66.7% (52.1–78.6%) | 20/20 | 10/25 |
+| Multi-modal, frozen Xception, 128 px | 88.9% (76.5–95.2%) | 20/20 | 20/25 |
+| Image only, frozen Xception, 128 px | 88.9% (76.5–95.2%) | 20/20 | 20/25 |
+| **Image only, fine-tuned Xception, 224 px** | **93.3% (82.1–97.7%)** | 19/20 | 23/25 |
+
+Metadata ablation for the multi-modal model (same images, different symptom inputs):
 
 | Inputs at test time | Accuracy (95% CI) |
 | :--- | :--- |
-| Real (synthetic) symptoms | 88.9% (76.5–95.2%), 40/45 |
+| Real (synthetic) symptoms | 88.9% (76.5–95.2%) |
 | Symptoms set to 0 | 91.1% (79.3–96.5%) |
 | Symptoms set to 1 | 82.2% (68.7–90.7%) |
 | Symptoms shuffled | 88.9% (76.5–95.2%) |
-| Symptoms-only rule, no image | 66.7% (52.1–78.6%) |
-
-With real symptoms: Monkeypox sensitivity 100% (20/20, CI 83.9–100%), specificity 80% (20/25, CI 60.9–91.1%).
 
 How to read this:
-- Zeroing or shuffling the symptoms barely changes accuracy, so this model's predictions come mostly
-  from the image. Setting both symptoms to 1 adds false Monkeypox calls, so the symptom inputs still
-  push the output, which is the direction the leaked training data taught.
-- The test set is small: the confidence intervals are wide and overlap, so differences between rows
-  are not statistically meaningful.
-- These are results on one patient-independent MSLD split, not evidence of clinical performance.
+- The symptoms add nothing on the test set: the image-only model matches the multi-modal one, and
+  zeroing or shuffling the symptoms barely changes accuracy. Setting both to 1 adds false Monkeypox
+  calls, the direction the leaked training data taught. The image-only models are the honest result.
+- Training at 224 px with augmentation reduced overfitting (final training accuracy about 95% instead
+  of 100%). On validation, the fine-tuning phase itself did not improve on the frozen phase, so most
+  of the gain likely comes from the larger input and the augmentation.
+- The test set is small: 93.3% vs 88.9% is two images, and the confidence intervals overlap, so the
+  improvement is not statistically established. Evaluating on all three MSLD folds would settle it.
+- Validation has only 18 patients, so early stopping is noisy and validation accuracy (75–80%) is
+  a poor guide to test accuracy.
+- These are results on one patient-independent split, not evidence of clinical performance.
 
 ## Notes
 * Clinical metadata used in this project is synthetically generated to simulate real-world diagnostic conditions.

@@ -77,31 +77,33 @@ def load_metadata_csv(csv_path, root=PROJECT_ROOT):
     return df
 
 
-def decode_and_preprocess(path):
+def decode_and_preprocess(path, image_size=IMAGE_SIZE):
     """Graph-mode image loader used by tf.data: any JPEG/PNG -> RGB -> bilinear resize -> Xception scaling."""
     import tensorflow as tf
     from tensorflow.keras.applications.xception import preprocess_input
 
     img = tf.io.decode_image(tf.io.read_file(path), channels=3, expand_animations=False)
-    img = tf.image.resize(tf.cast(img, tf.float32), IMAGE_SIZE, method="bilinear")
-    img.set_shape((*IMAGE_SIZE, 3))
+    img = tf.image.resize(tf.cast(img, tf.float32), image_size, method="bilinear")
+    img.set_shape((*image_size, 3))
     return preprocess_input(img)
 
 
-def preprocess_pil(img):
+def preprocess_pil(img, image_size=IMAGE_SIZE):
     """App-side loader matching decode_and_preprocess: PIL image -> (1, H, W, 3) model input."""
     import tensorflow as tf
     from tensorflow.keras.applications.xception import preprocess_input
 
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
-    arr = tf.image.resize(arr, IMAGE_SIZE, method="bilinear").numpy()
+    arr = tf.image.resize(arr, image_size, method="bilinear").numpy()
     return preprocess_input(arr[np.newaxis, ...])
 
 
-def make_dataset(df, batch_size=32, shuffle=False, seed=42, metadata=None):
+def make_dataset(df, batch_size=32, shuffle=False, seed=42, metadata=None,
+                 image_size=IMAGE_SIZE, image_only=False):
     """
     Build a tf.data pipeline that keeps image, metadata and label of each row together.
     `metadata` overrides the CSV symptom values (used for ablations); shape (len(df), 2).
+    `image_only=True` yields (image, label) for models without a metadata input.
     """
     import tensorflow as tf
 
@@ -114,14 +116,24 @@ def make_dataset(df, batch_size=32, shuffle=False, seed=42, metadata=None):
         ds = ds.shuffle(buffer_size=len(df), seed=seed, reshuffle_each_iteration=True)
 
     def to_inputs(path, m, label):
-        return {"image_input": decode_and_preprocess(path), "metadata_input": m}, label
+        img = decode_and_preprocess(path, image_size)
+        if image_only:
+            return img, label
+        return {"image_input": img, "metadata_input": m}, label
 
     return ds.map(to_inputs, num_parallel_calls=tf.data.AUTOTUNE).batch(batch_size).prefetch(tf.data.AUTOTUNE)
 
 
-def find_model_path(saved_dir=SAVED_MODEL_DIR):
+def model_spec(model):
+    """(image_size, uses_metadata) read from a loaded Keras model."""
+    inputs = model.inputs if isinstance(model.inputs, (list, tuple)) else [model.inputs]
+    image_input = next(t for t in inputs if len(t.shape) == 4)
+    return (int(image_input.shape[1]), int(image_input.shape[2])), len(inputs) > 1
+
+
+def find_model_path(saved_dir=SAVED_MODEL_DIR, name="model"):
     """Prefer the native .keras file, fall back to legacy .h5."""
-    for name in ("model.keras", "model.h5"):
+    for name in (f"{name}.keras", f"{name}.h5"):
         candidate = Path(saved_dir) / name
         if candidate.exists():
             return candidate
