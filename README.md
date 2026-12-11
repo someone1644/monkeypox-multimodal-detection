@@ -82,13 +82,13 @@ pip install -r requirements.txt
 ```bash
 python app/app.py
 ```
+The app loads the best model it finds in `saved_model/`, in this order: `image_only_finetuned`,
+`image_only`, then `model` (multi-modal). The symptom checkboxes appear only for the multi-modal
+model. To choose a model explicitly, set `MPX_MODEL`, e.g. `MPX_MODEL=model python app/app.py`.
 
 ## Quick Test
-Run the application and upload sample images from:
-data/sample_images/
-
-Ensure the model file is present in:
-saved_model/model.h5
+Run the application and upload sample images from `data/sample_images/`. These are the test images,
+so the app's accuracy on them matches the Results table below.
 
 ## Model Training
 ```bash
