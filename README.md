@@ -2,8 +2,7 @@
 
 ![Demo](assets/demo.png)
 
-*The screenshot shows an earlier version of the app with symptom checkboxes. The current default
-model works from the image alone, so the checkboxes are hidden unless you load the multi-modal model.*
+*The app running the fine-tuned image-only model on one of the test photos.*
 
 > **Please read this first.** This is a student learning project, not a medical tool. It has only
 > been tested on 45 images from a single public dataset, and its results say nothing about how it
