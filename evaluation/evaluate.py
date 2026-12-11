@@ -30,7 +30,7 @@ from utils.preprocessing import (
     CLASS_NAMES, METADATA_COLS, SAVED_MODEL_DIR, find_model_path, load_metadata_csv, make_dataset
 )
 
-plt.rcParams['font.sans-serif'] = 'Arial'
+plt.rcParams['font.sans-serif'] = ['Arial', 'DejaVu Sans']
 plt.rcParams['font.family'] = 'sans-serif'
 plt.rcParams['figure.facecolor'] = 'white'
 plt.rcParams['axes.facecolor'] = 'white'

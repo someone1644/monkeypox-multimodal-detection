@@ -103,7 +103,26 @@ metadata ablation (real, zeroed, all-ones and shuffled symptoms) and a symptoms-
 which show how much the model relies on the leaked symptom inputs.
 
 ## Results
-No performance figures are claimed. Earlier accuracy and recall numbers were affected by the label leak described above. A fair evaluation needs a model trained on images only, or clinical data collected independently of the label.
+Retrained with the current code (symptoms drawn once per patient; best epoch 3 of 7, validation
+accuracy 79.3%) and evaluated on the 45 held-out original test images. Monkeypox is the positive class.
+
+| Inputs at test time | Accuracy (95% CI) |
+| :--- | :--- |
+| Real (synthetic) symptoms | 88.9% (76.5–95.2%), 40/45 |
+| Symptoms set to 0 | 91.1% (79.3–96.5%) |
+| Symptoms set to 1 | 82.2% (68.7–90.7%) |
+| Symptoms shuffled | 88.9% (76.5–95.2%) |
+| Symptoms-only rule, no image | 66.7% (52.1–78.6%) |
+
+With real symptoms: Monkeypox sensitivity 100% (20/20, CI 83.9–100%), specificity 80% (20/25, CI 60.9–91.1%).
+
+How to read this:
+- Zeroing or shuffling the symptoms barely changes accuracy, so this model's predictions come mostly
+  from the image. Setting both symptoms to 1 adds false Monkeypox calls, so the symptom inputs still
+  push the output, which is the direction the leaked training data taught.
+- The test set is small: the confidence intervals are wide and overlap, so differences between rows
+  are not statistically meaningful.
+- These are results on one patient-independent MSLD split, not evidence of clinical performance.
 
 ## Notes
 * Clinical metadata used in this project is synthetically generated to simulate real-world diagnostic conditions.
